@@ -8,7 +8,7 @@ library(ggplot2)
 
 # 1. Load and Prepare Dataset
 
-data <- read_excel("data/Public.xlsx")
+data <- read.csv("data/DFW.csv")
 
 dfw <- data %>%
   filter(AIRPORT_ID %in% c("KDFW", "DFW"),
