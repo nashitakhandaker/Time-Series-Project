@@ -1,0 +1,656 @@
+---
+title: "DFW Airport Wildlife Strike Forecasting"
+subtitle: Seasonal ARIMA, VAR, MLP and ensemble forecasting
+output:
+  html_document:
+    toc: true
+  pdf_document:
+    toc: true
+params:
+  data_path: data/DFW.csv
+---
+
+This analysis models monthly reported wildlife strikes at Dallas/Fort Worth International Airport from 2010 through 2025. The fixed-origin evaluation uses 2025 as a holdout, while the rolling-window analysis follows the original script's full-series evaluation design. The rolling results therefore include some 2025 observations.
+
+The equal-weight ensemble is SARIMA + MLP each contributing 50% weight.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE, error = FALSE, fig.align = "center")
+
+library(readxl)
+library(dplyr)
+library(lubridate)
+library(forecast)
+library(tseries)
+library(vars)
+library(nnfor)
+library(ggplot2)
+library(tswge)
+```
+
+# Data preparation
+
+Filter DFW incident records to 2010–2025, aggregate monthly strike counts, and construct a monthly time series with frequency 12.
+
+```{r load-data}
+data <- read.csv(params$data_path)
+
+dfw <- data %>%
+  filter(AIRPORT_ID %in% c("KDFW", "DFW"),
+         INCIDENT_YEAR >= 2010,
+         INCIDENT_YEAR <= 2025) %>%
+  mutate(INCIDENT_DATE = as.Date(INCIDENT_DATE))
+
+# Aggregate monthly wildlife strikes
+monthly <- dfw %>%
+  mutate(month = floor_date(INCIDENT_DATE, "month")) %>%
+  count(month, name = "strikes")
+
+all_months <- data.frame(
+  month = seq(as.Date("2010-01-01"),
+              as.Date("2025-12-01"),
+              by = "month")
+)
+
+monthly <- all_months %>%
+  left_join(monthly, by = "month")
+
+monthly$strikes[is.na(monthly$strikes)] <- 0
+
+# Create monthly time series
+y <- ts(monthly$strikes,
+        start = c(2010, 1),
+        frequency = 12)
+```
+
+# Exploratory data analysis
+
+Inspect the monthly series, seasonal plot, autocorrelation, partial autocorrelation and spectral estimates.
+
+```{r eda}
+summary(y)
+
+plot(y,
+     main = "Monthly Wildlife Strikes at DFW",
+     xlab = "Year",
+     ylab = "Number of Strikes")
+
+ggseasonplot(y)
+
+plotts.sample.wge(
+  y,
+  lag.max = 48,
+  arlimits = TRUE,
+  periodogram = TRUE
+)
+
+pacf(y, lag.max = 48)
+spec.pgram(y, log = "no")
+```
+
+## Stationarity and differencing
+
+Apply the augmented Dickey–Fuller test and inspect seasonal differencing.
+
+```{r stationarity}
+adf.test(y)
+y_seasdiff <- diff(y, lag = 12)
+plotts.sample.wge(
+  y_seasdiff,
+  lag.max = 36,
+  arlimits = TRUE
+)
+adf.test(y_seasdiff)
+ndiffs(y_seasdiff)
+```
+
+# Training and test split
+
+Use January 2010–December 2024 for estimation and January–December 2025 for fixed-origin testing.
+
+```{r split}
+h <- 12
+y_train <- window(y, end = c(2024, 12))
+y_test <- window(y, start = c(2025, 1))
+```
+
+# Seasonal ARIMA model selection
+
+Compare automatic seasonal ARIMA selection using AICc with the manually specified SARIMA(1,1,1)(0,1,1)[12] candidate.
+
+```{r arima-selection}
+# Candidate 1
+model1 <- auto.arima(y_train,
+                     seasonal = TRUE,
+                     stepwise = FALSE,
+                     ic = "aicc")
+
+# Candidate 2
+model2 <- Arima(y_train,
+                order = c(1, 1, 1),
+                seasonal = c(0, 1, 1))
+
+summary(model1) # AR order: 1, 0, 0, Seasonal order: 2, 1, 0; No Drift
+summary(model2)
+
+AIC(model1, model2)
+```
+
+## Model diagnostics
+
+Examine residuals, coefficients, variance etc.
+
+```{r arima-diagnostics}
+checkresiduals(model1)
+checkresiduals(model2)
+
+# Model coefficients
+coef(model1)
+coef(model2)
+
+# White-noise variance
+model1$sigma2
+model2$sigma2
+
+# White-noise standard deviation
+sqrt(model1$sigma2)
+sqrt(model2$sigma2)
+```
+
+## Forecasting
+
+Generate six- and twelve-month forecasts.
+
+```{r arima-forecast}
+# Six-month forecasts
+plot(forecast(model1, h = 6),
+     main = "ARIMA Model 1: Six-Month Forecast")
+
+plot(forecast(model2, h = 6),
+     main = "ARIMA Model 2: Six-Month Forecast")
+
+# Twelve-month forecasts
+forecast1 <- forecast(model1, h = 12)
+forecast2 <- forecast(model2, h = 12)
+
+plot(forecast1,
+     main = "ARIMA Model 1: Twelve-Month Forecast")
+
+plot(forecast2,
+     main = "ARIMA Model 2: Twelve-Month Forecast")
+```
+
+## Fixed-origin forecast accuracy
+
+Evaluate the first forecast and the pooled first six forecast errors against the test observations.
+
+```{r arima-accuracy}
+accuracy(forecast1, y_test)
+accuracy(forecast2, y_test)
+
+# One-month forecast error
+rmse1_model1 <- abs(y_test[1] - forecast1$mean[1])
+rmse1_model2 <- abs(y_test[1] - forecast2$mean[1])
+
+# First six months forecast RMSE
+rmse6_model1 <- sqrt(mean(
+  (y_test[1:6] - forecast1$mean[1:6])^2
+))
+
+rmse6_model2 <- sqrt(mean(
+  (y_test[1:6] - forecast2$mean[1:6])^2
+))
+```
+
+## Rolling-window forecast accuracy
+
+Use a 120-month rolling window and fixed model orders to evaluate one-step and pooled horizons 1–6 forecast errors. The rolling evaluation retains the original full-series boundaries.
+
+```{r arima-rolling}
+window_size <- 120
+
+errors1_1 <- c()
+errors1_6 <- c()
+errors2_1 <- c()
+errors2_6 <- c()
+
+for (i in window_size:(length(y) - 6)) {
+  
+  train <- window(
+    y,
+    start = time(y)[i - window_size + 1],
+    end = time(y)[i]
+  )
+  test <- y[(i + 1):(i + 6)]
+  
+  fit1 <- Arima(
+    train,
+    order = c(1, 0, 0),
+    seasonal = c(2, 1, 0),
+    include.drift = FALSE)
+  
+  fit2 <- Arima(
+    train,
+    order = c(1, 1, 1),
+    seasonal = c(0, 1, 1)
+  )
+  
+  pred1 <- forecast(fit1, h = 6)
+  pred2 <- forecast(fit2, h = 6)
+  
+  errors1_1 <- c(errors1_1,
+                 (test[1] - pred1$mean[1])^2)
+  
+  errors2_1 <- c(errors2_1,
+                 (test[1] - pred2$mean[1])^2)
+  
+  errors1_6 <- c(errors1_6,
+                 mean((test[1:6] - pred1$mean[1:6])^2))
+  
+  errors2_6 <- c(errors2_6,
+                 mean((test[1:6] - pred2$mean[1:6])^2))
+}
+
+rolling_results <- data.frame(
+  Model = c("ARIMA Model 1", "ARIMA Model 2"),
+  RMSE_1 = c(
+    sqrt(mean(errors1_1)),
+    sqrt(mean(errors2_1))
+  ),
+  RMSE_6 = c(
+    sqrt(mean(errors1_6)),
+    sqrt(mean(errors2_6))
+  )
+)
+```
+
+# Vector autoregression: Small and Other
+
+Partition monthly strikes into Small and Other, where Other includes every strike not classified as Small. The sum of the two series reconstructs the total. Inspect their distributions and cross-correlation.
+
+This partitioning was selected because small strikes is the overwhelming number of strikes in the dataset. So, small vs everything else gives a balance to have two input components to the VAR model.
+
+```{r var-data}
+small_monthly <- dfw %>%
+  filter(SIZE == "Small") %>%
+  mutate(month = floor_date(INCIDENT_DATE, "month")) %>%
+  count(month, name = "small")
+
+var_monthly <- monthly %>%
+  left_join(small_monthly, by = "month")
+
+# Counts by size. "Large" is very minimal while small dominates
+# So, we split into small and all other sizes as var model inputs
+table(dfw$SIZE, useNA = "ifany")
+
+# Small series vs all remaining wildlife strikes
+var_monthly$small[is.na(var_monthly$small)] <- 0
+var_monthly$other <- var_monthly$strikes - var_monthly$small
+
+var_data <- ts(
+  var_monthly[, c("small", "other")],
+  start = c(2010, 1),
+  frequency = 12
+)
+
+plot(var_data)
+cor(var_data)
+plotts.sample.wge(var_data[, "small"])
+plotts.sample.wge(var_data[, "other"])
+
+# Cross-correlation
+ccf(var_data[, "small"],
+    var_data[, "other"],
+    lag.max = 36,
+    main = "Small vs Other Wildlife Strikes")
+```
+
+## Model selection and estimation
+
+Select the VAR lag order using AIC on the training period and include monthly seasonal deterministic terms.
+
+```{r var-selection}
+var_train <- window(var_data,
+                    end = c(2024, 12))
+
+var_test <- window(var_data,
+                   start = c(2025, 1))
+
+# Select lag order
+lag_selection <- VARselect(
+  var_train,
+  lag.max = 12,
+  type = "const",
+  season = 12
+)
+
+lag_selection$selection
+p <- lag_selection$selection["AIC(n)"]
+
+# Fit VAR model
+var_model <- VAR(
+  var_train,
+  p = p,
+  type = "const",
+  season = 12
+)
+
+summary(var_model)
+```
+
+## Model diagnostics
+
+Check stability, apply the adjusted Portmanteau test, and examine the summed residuals for total strikes.
+
+```{r var-diagnostics}
+# Stability
+roots(var_model)
+
+# Residual autocorrelation
+serial.test(
+  var_model,
+  lags.pt = 16,
+  type = "PT.adjusted"
+)
+
+var_total_res <- rowSums(residuals(var_model))
+plotts.sample.wge(
+  var_total_res,
+  arlimits = TRUE,
+  lag.max = 36
+)
+```
+
+## Forecasting
+
+Generate forecasts of both components for the twelve-month test period.
+
+```{r var-forecast}
+var_forecast <- predict(
+  var_model,
+  n.ahead = 12,
+  ci = 0.95
+)
+
+plot(var_forecast)
+```
+
+## Fixed-origin forecast accuracy
+
+Sum the component forecasts before calculating total-strike forecast errors.
+
+```{r var-accuracy}
+actual <- rowSums(var_test)
+small_pred <- var_forecast$fcst$small[, "fcst"]
+other_pred <- var_forecast$fcst$other[, "fcst"]
+predicted <- small_pred + other_pred # Total strike forecasts
+
+# One-month forecast error
+var_rmse1 <- abs(actual[1] - predicted[1])
+
+# First six months forecast RMSE
+
+var_rmse6 <- sqrt(mean(
+  (actual[1:6] - predicted[1:6])^2
+))
+
+# Twelve-month forecast RMSE
+var_rmse12 <- sqrt(mean(
+  (actual - predicted)^2
+))
+```
+
+## Rolling-window forecast accuracy
+
+Re-estimate VAR coefficients at each rolling origin and evaluate reconstructed total-strike forecasts.
+
+```{r var-rolling}
+var_errors1 <- c()
+var_errors6 <- c()
+
+for (i in window_size:(nrow(var_data) - 6)) {
+  train <- var_data[(i - window_size + 1):i, ]
+  
+  fit <- VAR(
+    train,
+    p = p,
+    type = "const",
+    season = 12
+  )
+  
+  pred <- predict(fit, n.ahead = 6)
+  actual6 <- rowSums(var_data[(i + 1):(i + 6), c("small", "other")])
+  actual1 <- actual6[1]
+
+  pred6 <- pred$fcst$small[1:6, "fcst"] + pred$fcst$other[1:6, "fcst"]
+  pred1 <- pred6[1]
+
+  var_errors1 <- c(
+     var_errors1,
+    (actual1 - pred1)^2
+  )
+  
+  var_errors6 <- c(
+    var_errors6,
+    mean((actual6 - pred6)^2)
+  )
+}
+
+var_rolling1 <- sqrt(mean(var_errors1))
+var_rolling6 <- sqrt(mean(var_errors6))
+```
+
+# Multilayer perceptron (MLP)
+
+Fit the neural network model using 30 repetitions and mean combination. Using 30 repetitions instead of the default 50 reduces the computation cost significantly. Otherwise, it takes too long to perform these computations.
+
+```{r mlp-selection}
+# Fit MLP model
+
+mlp_model <- mlp(y_train, reps = 30, comb = "mean")
+mlp_model
+
+# Create forecast object before accessing its residuals
+f_lag = h # 12 Months test
+mlp_forecast <- forecast(mlp_model, h = f_lag)
+```
+
+## Model diagnostics
+
+Inspect the network and in-sample residuals.
+
+```{r mlp-diagnostics}
+# plot
+plot(mlp_model)
+
+# Residual diagnostics
+mlp_res <- na.omit(mlp_forecast$residuals)
+plotts.sample.wge(
+  mlp_res,
+  lag.max = 36,
+  arlimits = TRUE
+)
+```
+
+## Forecasting
+
+Plot the twelve-month forecast.
+
+```{r mlp-forecast}
+plot(mlp_forecast)
+```
+
+## Fixed-origin forecast accuracy
+
+Evaluate the first forecast, first six forecasts and full twelve-month forecast.
+
+```{r mlp-accuracy}
+actual <- y_test
+predicted <- mlp_forecast$mean
+
+# One-month forecast error
+mlp_rmse1 <- abs(actual[1] - predicted[1])
+
+# First six months forecast RMSE
+mlp_rmse6 <- sqrt(mean(
+  (actual[1:6] - predicted[1:6])^2
+))
+
+# Twelve-month forecast RMSE
+mlp_rmse12 <- sqrt(mean(
+  (actual - predicted)^2
+))
+```
+
+## Rolling-window forecast accuracy
+
+Refit the MLP within each 120-month rolling window using 30 repetitions. This section requires substantial computation even with the 30 repetitions. 
+
+```{r mlp-rolling, results="hide"}
+mlp_errors1 <- c()
+mlp_errors6 <- c()
+
+for (i in window_size:(length(y) - 6)) {
+    
+  train <- window(
+    y,
+    start = time(y)[i - window_size + 1],
+    end = time(y)[i]
+  )
+  test <- as.numeric(y[(i + 1):(i + 6)])
+  print(i)
+  mlp.fit <- mlp(train, reps = 30, comb = "mean")
+  mlp.pred <- forecast(mlp.fit, h = 6)
+
+  mlp_errors1 <- c(mlp_errors1, (test[1] - mlp.pred$mean[1])^2)
+  mlp_errors6 <- c(mlp_errors6, mean((test[1:6] - mlp.pred$mean[1:6])^2))
+}
+
+mlp_rolling1 <- sqrt(mean(mlp_errors1))
+mlp_rolling6 <- sqrt(mean(mlp_errors6))
+```
+
+# Individual model comparison
+
+Compare fixed-origin and rolling-window accuracy for the four individual models.
+
+```{r comparison}
+final_results <- data.frame(
+  Model = c(
+    "ARIMA Model 1",
+    "ARIMA Model 2",
+    "VAR",
+    "MLP"
+  ),
+  
+  RMSE_1 = c(
+    rmse1_model1,
+    rmse1_model2,
+    var_rmse1,
+    mlp_rmse1
+  ),
+  
+  RMSE_6 = c(
+    rmse6_model1,
+    rmse6_model2,
+    var_rmse6,
+    mlp_rmse6
+  ),
+  
+  Rolling_RMSE_1 = c(
+    rolling_results$RMSE_1,
+    var_rolling1,
+    mlp_rolling1
+  ),
+  
+  Rolling_RMSE_6 = c(
+    rolling_results$RMSE_6,
+    var_rolling6,
+    mlp_rolling6
+  )
+)
+
+print(final_results)
+```
+
+# Ensemble: SARIMA + VAR
+
+Combine the total-strike SARIMA forecast and the reconstructed total-strike VAR forecast with equal weights.
+
+```{r ensemble}
+actual <- y_test
+
+# SARIMA forecasts
+sarima_pred <- forecast1$mean
+
+# VAR forecasts (reconstruct total wildlife strikes)
+var_pred <- var_forecast$fcst$small[, "fcst"] + var_forecast$fcst$other[, "fcst"]
+
+# Equal-weight ensemble
+ensemble_pred <- 0.5 * sarima_pred + 0.5 * var_pred
+
+# Convert to time series
+ensemble_ts <- ts(
+  ensemble_pred,
+  start = start(y_test),
+  frequency = 12
+)
+
+# Forecast errors
+ensemble_res <- actual - ensemble_pred
+
+# Forecast accuracy
+ensemble_rmse1 <- abs(ensemble_res[1])
+ensemble_rmse6 <- sqrt(mean(ensemble_res[1:6]^2))
+ensemble_rmse12 <- sqrt(mean(ensemble_res^2))
+
+print(c(
+  RMSE_1 = ensemble_rmse1,
+  RMSE_6 = ensemble_rmse6,
+  RMSE_12 = ensemble_rmse12
+))
+
+plot(
+  y_test,
+  type = "o",
+  col = "black",
+  lwd = 2,
+  ylim = range(c(actual,
+                 sarima_pred,
+                 var_pred,
+                 ensemble_pred)),
+  main = "SARIMA + VAR Ensemble Forecast",
+  xlab = "Year",
+  ylab = "Number of Wildlife Strikes"
+)
+
+lines(ts(as.numeric(sarima_pred), start = start(y_test), frequency = 12),
+      col = "blue", lty = 2, lwd = 2)
+lines(ts(as.numeric(var_pred), start = start(y_test), frequency = 12),
+      col = "darkgreen", lty = 2, lwd = 2)
+lines(ensemble_ts, col = "red", lwd = 2)
+legend("topright", legend = c("Actual", "SARIMA", "VAR", "Ensemble"),
+       col = c("black", "blue", "darkgreen", "red"),
+       lty = c(1, 2, 2, 1), lwd = 2, bty = "n")
+```
+
+## Holdout comparison including the ensemble
+
+Compare all five configurations over the same fixed-origin test period. The ensemble uses equal weights and does not have a rolling-window RMSE.
+
+```{r ensemble-comparison}
+test_errors <- cbind(
+  "ARIMA Model 1" = y_test - forecast1$mean,
+  "ARIMA Model 2" = y_test - forecast2$mean,
+  "VAR" = y_test - var_pred,
+  "MLP" = y_test - mlp_forecast$mean,
+  "Ensemble (SARIMA + VAR)" = y_test - ensemble_pred
+)
+test_results <- data.frame(
+  Model = colnames(test_errors),
+  RMSE_1to6 = sqrt(colMeans(test_errors[1:6, , drop = FALSE]^2)),
+  RMSE_1to12 = sqrt(colMeans(test_errors^2)),
+  row.names = NULL
+)
+knitr::kable(test_results, digits = 3)
+```
