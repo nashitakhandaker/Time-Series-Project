@@ -12,7 +12,7 @@ params:
 
 This analysis models monthly reported wildlife strikes at Dallas/Fort Worth International Airport from 2010 through 2025. The fixed-origin evaluation uses 2025 as a holdout, while the rolling-window analysis follows the original script's full-series evaluation design. The rolling results therefore include some 2025 observations.
 
-The equal-weight ensemble is SARIMA + MLP each contributing 50% weight.
+The equal-weight ensemble is SARIMA + VAR each contributing 50% weight.
 
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE, error = FALSE, fig.align = "center")
