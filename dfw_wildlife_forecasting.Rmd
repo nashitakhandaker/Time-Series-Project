@@ -14,6 +14,13 @@ This analysis models monthly reported wildlife strikes at Dallas/Fort Worth Inte
 
 The equal-weight ensemble is SARIMA + VAR each contributing 50% weight.
 
+**Problem and forecast horizons.** DFW's wildlife hazard management team plans habitat work, patrols and bird-control staffing around expected strike volume. The analysis uses two horizons:
+
+* **Short term: 1 month ahead** for next-month patrol and staffing.
+* **Long term: 6 months ahead** for seasonal mitigation planning ahead of the spring and autumn migration peaks.
+
+Each model is scored on both horizons with the ASE on the 2025 holdout and the rolling-window RMSE.
+
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE, error = FALSE, fig.align = "center")
 
@@ -26,6 +33,8 @@ library(vars)
 library(nnfor)
 library(ggplot2)
 library(tswge)
+
+set.seed(2026)
 ```
 
 # Data preparation
@@ -157,6 +166,80 @@ sqrt(model1$sigma2)
 sqrt(model2$sigma2)
 ```
 
+## Factored form and factor tables
+
+Write both candidates in factored form using the tswge sign convention.
+
+* **Model 1:** $(1 - 0.468B)(1 + 0.547B^{12} + 0.356B^{24})(1 - B^{12})(X_t - \mu) = a_t$.
+* **Model 2:** $(1 - 0.467B)(1 - B)(1 - B^{12})X_t = (1 - B)(1 - B^{12})a_t$, with $\hat\theta_1 \approx 1$ and $\hat\Theta_1 \approx 1$.
+
+The nonstationary factor $(1 - B^{12})$ is shared by both models. In Model 2 the MA factors almost exactly cancel the differencing factors, which shows overdifferencing.
+
+```{r factor-tables}
+m1 <- coef(model1)
+m2 <- coef(model2)
+
+# Model 1: stationary AR part (1 - phi1 B)(1 - Phi1 B^12 - Phi2 B^24)
+phi_m1 <- mult.wge(
+  fac1 = unname(m1["ar1"]),
+  fac2 = c(rep(0, 11), unname(m1["sar1"]),
+           rep(0, 11), unname(m1["sar2"]))
+)$model.coef
+factor.wge(phi = phi_m1)
+
+# Nonstationary seasonal factor shared by both models
+factor.wge(phi = c(rep(0, 11), 1))
+
+# Model 2: AR(1) plus MA (1 - theta1 B)(1 - Theta1 B^12), tswge sign convention
+theta_m2 <- mult.wge(
+  fac1 = -unname(m2["ma1"]),
+  fac2 = c(rep(0, 11), -unname(m2["sma1"]))
+)$model.coef
+factor.wge(phi = unname(m2["ar1"]), theta = theta_m2)
+
+# White-noise variance
+c(model1 = model1$sigma2, model2 = model2$sigma2)
+```
+
+## Spectral densities of generated realizations
+
+Generate 10 realizations from each fitted model and overlay their Parzen spectral densities on the spectrum of the training data. The better model is the one whose realizations reproduce the data's spectrum.
+
+```{r realization-spectra, fig.width = 10, fig.height = 4.5}
+n_train <- length(y_train)
+pz_data <- parzen.wge(as.numeric(y_train), plot = FALSE)
+
+spec_m1 <- sapply(1:10, function(k) {
+  r <- gen.aruma.wge(n_train, phi = phi_m1, s = 12,
+                     vara = model1$sigma2, plot = FALSE, sn = k)
+  parzen.wge(r, plot = FALSE)$pzgram
+})
+
+spec_m2 <- sapply(1:10, function(k) {
+  r <- gen.aruma.wge(n_train, phi = unname(m2["ar1"]), theta = theta_m2,
+                     d = 1, s = 12, vara = model2$sigma2,
+                     plot = FALSE, sn = k)
+  parzen.wge(r, plot = FALSE)$pzgram
+})
+
+y_rng <- range(c(spec_m1, spec_m2, pz_data$pzgram))
+par(mfrow = c(1, 2))
+for (m in list(list(spec_m1, "Model 1: SARIMA(1,0,0)(2,1,0)[12]"),
+               list(spec_m2, "Model 2: SARIMA(1,1,1)(0,1,1)[12]"))) {
+  matplot(pz_data$freq, m[[1]], type = "l", lty = 1,
+          col = adjustcolor("steelblue", 0.5), ylim = y_rng,
+          xlab = "Frequency", ylab = "dB", main = m[[2]])
+  lines(pz_data$freq, pz_data$pzgram, col = "black", lwd = 3)
+  legend("topright", legend = c("Data", "10 realizations"),
+         col = c("black", "steelblue"), lwd = c(3, 1), bty = "n")
+}
+par(mfrow = c(1, 1))
+
+# Mean absolute distance (dB) between realization spectra and the data spectrum
+c(model1 = mean(abs(spec_m1 - pz_data$pzgram)),
+  model2 = mean(abs(spec_m2 - pz_data$pzgram)))
+```
+
 ## Forecasting
 
 Generate six- and twelve-month forecasts.
@@ -174,10 +257,18 @@ forecast1 <- forecast(model1, h = 12)
 forecast2 <- forecast(model2, h = 12)
 
 plot(forecast1,
-     main = "ARIMA Model 1: Twelve-Month Forecast")
+     main = "ARIMA Model 1: Twelve-Month Forecast",
+     xlim = c(2020, 2026))
+lines(y_test, col = "red", lwd = 2)
+legend("topleft", legend = c("Forecast", "Actual 2025"),
+       col = c("blue", "red"), lwd = 2, bty = "n")
 
 plot(forecast2,
-     main = "ARIMA Model 2: Twelve-Month Forecast")
+     main = "ARIMA Model 2: Twelve-Month Forecast",
+     xlim = c(2020, 2026))
+lines(y_test, col = "red", lwd = 2)
+legend("topleft", legend = c("Forecast", "Actual 2025"),
+       col = c("blue", "red"), lwd = 2, bty = "n")
 ```
 
 ## Fixed-origin forecast accuracy
@@ -211,6 +302,8 @@ window_size <- 120
 
 errors1_1 <- c()
 errors1_6 <- c()
+roll_sarima_pred <- list()
+roll_actual <- list()
 errors2_1 <- c()
 errors2_6 <- c()
 
@@ -237,6 +330,8 @@ for (i in window_size:(length(y) - 6)) {
   
   pred1 <- forecast(fit1, h = 6)
   pred2 <- forecast(fit2, h = 6)
+  roll_sarima_pred[[length(roll_sarima_pred) + 1]] <- as.numeric(pred1$mean)
+  roll_actual[[length(roll_actual) + 1]] <- as.numeric(test)
   
   errors1_1 <- c(errors1_1,
                  (test[1] - pred1$mean[1])^2)
@@ -407,6 +502,7 @@ Re-estimate VAR coefficients at each rolling origin and evaluate reconstructed t
 ```{r var-rolling}
 var_errors1 <- c()
 var_errors6 <- c()
+roll_var_pred <- list()
 
 for (i in window_size:(nrow(var_data) - 6)) {
   train <- var_data[(i - window_size + 1):i, ]
@@ -424,6 +520,7 @@ for (i in window_size:(nrow(var_data) - 6)) {
 
   pred6 <- pred$fcst$small[1:6, "fcst"] + pred$fcst$other[1:6, "fcst"]
   pred1 <- pred6[1]
+  roll_var_pred[[length(roll_var_pred) + 1]] <- as.numeric(pred6)
 
   var_errors1 <- c(
      var_errors1,
@@ -653,4 +750,101 @@ test_results <- data.frame(
   row.names = NULL
 )
 knitr::kable(test_results, digits = 3)
+```
+
+## Rolling-window RMSE for the ensemble
+
+The SARIMA and VAR rolling loops use the same origins, so their stored forecasts can be averaged at each origin.
+
+```{r ensemble-rolling}
+ens_err1 <- c()
+ens_err6 <- c()
+for (k in seq_along(roll_actual)) {
+  ens <- 0.5 * roll_sarima_pred[[k]] + 0.5 * roll_var_pred[[k]]
+  ens_err1 <- c(ens_err1, (roll_actual[[k]][1] - ens[1])^2)
+  ens_err6 <- c(ens_err6, mean((roll_actual[[k]] - ens)^2))
+}
+ens_rolling1 <- sqrt(mean(ens_err1))
+ens_rolling6 <- sqrt(mean(ens_err6))
+c(ens_rolling1, ens_rolling6)
+```
+
+# Final model comparison: ASE and rolling-window RMSE
+
+Short horizon = 1 month and long horizon = 6 months. The holdout ASE is the mean squared error of the 2025 forecasts (for one month this is the squared error of January 2025). The rolling-window RMSE pools 67 origins.
+
+```{r final-comparison}
+holdout_err <- cbind(
+  "SARIMA Model 1" = y_test - forecast1$mean,
+  "SARIMA Model 2" = y_test - forecast2$mean,
+  "VAR" = y_test - var_pred,
+  "MLP" = y_test - mlp_forecast$mean,
+  "Ensemble (SARIMA + VAR)" = y_test - ensemble_pred
+)
+comparison <- data.frame(
+  Model = colnames(holdout_err),
+  ASE_short = holdout_err[1, ]^2,
+  ASE_long = colMeans(holdout_err[1:6, , drop = FALSE]^2),
+  rwRMSE_short = c(rolling_results$RMSE_1, var_rolling1,
+                   mlp_rolling1, ens_rolling1),
+  rwRMSE_long = c(rolling_results$RMSE_6, var_rolling6,
+                  mlp_rolling6, ens_rolling6),
+  row.names = NULL
+)
+knitr::kable(comparison, digits = 2,
+             col.names = c("Model", "ASE 1-month", "ASE 6-month",
+                           "rwRMSE 1-month", "rwRMSE 6-month"))
+```
+
+# Final forecasts: VAR
+
+The VAR has the lowest rolling-window RMSE at both horizons over 67 forecast origins, with the ensemble a close second. On the single 2025 holdout year the SARIMA models have the lowest ASE, but one year is a small sample. The rolling results are the more reliable evidence, so the VAR is the recommended model. It also gives the client separate Small and Other forecasts.
+
+Refit the VAR on all data through December 2025 and forecast January–June 2026. The prediction interval for total strikes uses the forecast-error covariance of the sum of both series, which accounts for the correlation between the Small and Other innovations.
+
+```{r final-forecast}
+var_full <- VAR(var_data, p = p, type = "const", season = 12)
+h_long <- 6
+final_fc <- predict(var_full, n.ahead = h_long, ci = 0.95)
+final_total <- final_fc$fcst$small[, "fcst"] + final_fc$fcst$other[, "fcst"]
+
+# Forecast-error covariance: MSE(h) = sum_{i=0}^{h-1} Phi_i Sigma Phi_i'
+Phi_full <- Phi(var_full, nstep = h_long - 1)
+Sigma_u <- summary(var_full)$covres
+total_se <- sapply(1:h_long, function(hh) {
+  M <- Reduce(`+`, lapply(1:hh, function(i)
+    Phi_full[, , i] %*% Sigma_u %*% t(Phi_full[, , i])))
+  sqrt(sum(M))
+})
+
+final_table <- data.frame(
+  Month = format(seq(as.Date("2026-01-01"), by = "month",
+                     length.out = h_long), "%b %Y"),
+  Forecast = final_total,
+  Lower_95 = pmax(final_total - 1.96 * total_se, 0),
+  Upper_95 = final_total + 1.96 * total_se
+)
+knitr::kable(final_table, digits = 1)
+
+fc_ts <- ts(final_total, start = c(2026, 1), frequency = 12)
+lo_ts <- ts(final_table$Lower_95, start = c(2026, 1), frequency = 12)
+hi_ts <- ts(final_table$Upper_95, start = c(2026, 1), frequency = 12)
+recent <- window(y, start = c(2022, 1))
+
+plot(recent, xlim = c(2022, 2026.5),
+     ylim = c(0, 1.3 * max(c(recent, hi_ts))),
+     main = "VAR final forecast: total DFW wildlife strikes, Jan-Jun 2026",
+     xlab = "Year", ylab = "Strikes per month", lwd = 2)
+polygon(c(time(fc_ts), rev(time(fc_ts))),
+        c(lo_ts, rev(hi_ts)),
+        col = adjustcolor("steelblue", 0.25), border = NA)
+lines(fc_ts, col = "steelblue", lwd = 2, type = "o", pch = 19)
+points(time(fc_ts)[1], fc_ts[1], col = "firebrick", pch = 19, cex = 1.6)
+abline(v = 2026, lty = 3, col = "grey40")
+legend("top", ncol = 2,
+       legend = c("Observed", "6-month forecast", "1-month forecast",
+                  "95% prediction interval"),
+       col = c("black", "steelblue", "firebrick",
+               adjustcolor("steelblue", 0.4)),
+       lwd = c(2, 2, NA, 8), pch = c(NA, 19, 19, NA), bty = "n")
 ```
